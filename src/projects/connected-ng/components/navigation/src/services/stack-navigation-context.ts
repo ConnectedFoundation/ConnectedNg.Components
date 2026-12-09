@@ -23,6 +23,18 @@ export class StackNavigationContext {
   private popstateHandler?: (event: PopStateEvent) => void;
   private handlingPopstate = false;
 
+  /*
+   * Browser history written by this context, so the history stays in step with the stack: every entry carries this
+   * context's session id and its index into `historyDepths`, the stack depth of that entry. A back step in the app goes
+   * back in the browser history (instead of pushing a new entry, which made the browser's back button return to the
+   * page just left), and the browser's back/forward sets the stack to the depth of the entry it arrives at.
+   */
+  private historySession = StackNavigationContext.newHistorySession();
+  private historyDepths: number[] = [];
+  private historyIndex = -1;
+  /** Set while an in-app back step waits for the popstate of its history.go(). */
+  private pendingHistoryIndex: number | null = null;
+
   stack = signal<StackPageNavigationInfo<unknown>[]>([]);
   private skipUrlUpdate = false;
 
@@ -51,48 +63,180 @@ export class StackNavigationContext {
       return;
     }
 
-    // Listen to native popstate directly so Angular's router never sees the event.
+    // The entry the shell starts on becomes this context's first history entry.
+    this.pendingHistoryIndex = null;
+    this.startHistoryRecord();
+
     this.popstateHandler = (event: PopStateEvent) => {
-      // Immediately undo the browser's back/forward by pushing the current
-      // stack URL back into history. This cancels the browser's navigation
-      // so Angular's router never processes the stale URL.
-      const correctUrl = this.getFullUrl();
+      const state = event.state;
+      const ownEntry = state?.stackNav && state.stackSession === this.historySession
+        && typeof state.stackIndex === 'number' && state.stackIndex < this.historyDepths.length;
+
       this.handlingPopstate = true;
 
-      if (event.state?.stackForward) {
-        // Forward navigation: reconstruct from the URL the browser navigated to
-        const forwardUrl = window.location.pathname;
-        let relativePath = forwardUrl;
-        const basePrefix = this.locationStrategy ? this.locationStrategy.getBaseHref() : '/';
-        if (basePrefix && basePrefix !== '/' && relativePath.startsWith(basePrefix)) {
-          relativePath = relativePath.substring(basePrefix.length);
-        }
-        if (this.basePath && relativePath.startsWith('/' + this.basePath)) {
-          relativePath = relativePath.substring(('/' + this.basePath).length);
-        }
-        if (relativePath.startsWith('/')) {
-          relativePath = relativePath.substring(1);
-        }
-        const segments = relativePath.split('/').filter(s => s.length > 0);
-        if (segments.length > 0) {
-          this.skipUrlUpdate = true;
-          this.reconstructFromUrl(segments, rootPage);
-          this.skipUrlUpdate = false;
-          // Replace the current entry so it has our stack marker
-          this.nativeReplaceState(this.getFullUrl());
-        }
-      } else {
-        // Back navigation: undo the browser's navigation, then run our back() logic
-        history.pushState({ stackNav: true }, '', correctUrl);
-        if (this.stack().length > 1) {
-          this.back();
-        }
-      }
+      try {
+        if (!ownEntry) {
+          this.pendingHistoryIndex = null;
 
-      this.handlingPopstate = false;
+          if (!this.isLocationInStack()) {
+            // The browser left this shell's URL space (e.g. back to another route): the router handles it.
+            return;
+          }
+
+          // An entry this context did not write (e.g. from before a page reload): rebuild the stack from its URL and
+          // start a new history record on it.
+          this.reconstructFromLocation(rootPage);
+          this.startHistoryRecord();
+          return;
+        }
+
+        const index: number = state.stackIndex;
+        const depth = this.historyDepths[index];
+        this.historyIndex = index;
+
+        if (this.pendingHistoryIndex === index) {
+          // The history.go() of an in-app back step: the stack was already updated. If it changed again while the
+          // step was pending (e.g. a second back), bring this entry in line with it.
+          this.pendingHistoryIndex = null;
+
+          if (depth !== this.stack().length) {
+            this.nativeReplaceState(this.getFullUrl());
+          }
+
+          return;
+        }
+
+        this.pendingHistoryIndex = null;
+
+        if (depth < this.stack().length) {
+          // Back: keep the pages below, so they keep their state and outputs.
+          this.skipUrlUpdate = true;
+          this.stack.update(s => s.slice(0, Math.max(depth, 1)));
+          this.skipUrlUpdate = false;
+        } else if (depth > this.stack().length) {
+          // Forward: the pages were removed from the stack, rebuild them from the URL.
+          this.reconstructFromLocation(rootPage);
+        }
+      } finally {
+        this.handlingPopstate = false;
+      }
     };
 
     window.addEventListener('popstate', this.popstateHandler);
+  }
+
+  private historyState(index: number) {
+    return { stackNav: true, stackForward: true, stackSession: this.historySession, stackIndex: index };
+  }
+
+  private static newHistorySession() {
+    return Math.random().toString(36).slice(2);
+  }
+
+  /**
+   * Starts a new history record on the current entry. A new session id makes entries of the previous record foreign,
+   * so an old entry can never be read as one of the new record's indexes.
+   */
+  private startHistoryRecord() {
+    this.historySession = StackNavigationContext.newHistorySession();
+    this.historyDepths = [this.stack().length];
+    this.historyIndex = 0;
+    this.replaceHistoryState(this.historyState(0), this.getFullUrl());
+  }
+
+  /** Replaces the current entry, keeping state other code (e.g. Angular's router) stored on it. */
+  private replaceHistoryState(state: object, url: string) {
+    const current = history.state;
+    history.replaceState(current && typeof current === 'object' ? { ...current, ...state } : state, '', url);
+  }
+
+  /** True when the browser is on this context's entry at `historyIndex` (not one another party pushed). */
+  private isOnOwnHistoryEntry(): boolean {
+    const state = history.state;
+    return !!state?.stackNav && state.stackSession === this.historySession && state.stackIndex === this.historyIndex;
+  }
+
+  /** True when the current browser URL is inside this context's base path. */
+  private isLocationInStack(): boolean {
+    if (!this.basePath) {
+      return true;
+    }
+
+    const relativePath = this.getRelativeLocationPath();
+    return relativePath === this.basePath || relativePath.startsWith(this.basePath + '/');
+  }
+
+  /** The current browser path without the base href and leading slash. */
+  private getRelativeLocationPath(): string {
+    let relativePath = window.location.pathname;
+    const basePrefix = this.locationStrategy ? this.locationStrategy.getBaseHref() : '/';
+    if (basePrefix && basePrefix !== '/' && relativePath.startsWith(basePrefix)) {
+      relativePath = relativePath.substring(basePrefix.length);
+    }
+    if (relativePath.startsWith('/')) {
+      relativePath = relativePath.substring(1);
+    }
+    return relativePath;
+  }
+
+  /** Rebuilds the stack from the current browser URL without writing history. */
+  private reconstructFromLocation(rootPage: StackPageInfo<unknown>) {
+    let relativePath = this.getRelativeLocationPath();
+    if (this.basePath && (relativePath === this.basePath || relativePath.startsWith(this.basePath + '/'))) {
+      relativePath = relativePath.substring(this.basePath.length);
+    }
+    const segments = relativePath.split('/').filter(s => s.length > 0);
+
+    this.skipUrlUpdate = true;
+    this.reconstructFromUrl(segments, rootPage);
+    this.skipUrlUpdate = false;
+  }
+
+  /**
+   * Shortens the stack to `length` pages. When the browser history has this context's entry for that depth just
+   * behind the current one(s), steps back to it, so no new history entry is added; otherwise replaces the current
+   * entry.
+   */
+  private truncateTo(length: number) {
+    this.stack.update(s => s.slice(0, length));
+
+    if (this.skipUrlUpdate || !this._managesUrl || this.handlingPopstate) {
+      return;
+    }
+
+    const target = this.findHistoryIndexForDepth(length);
+
+    if (target !== null) {
+      this.pendingHistoryIndex = target;
+      history.go(target - this.historyIndex);
+      return;
+    }
+
+    this.updateUrl(true);
+  }
+
+  /*
+   * The nearest earlier history entry of this context with exactly `depth` pages, with only deeper entries between it
+   * and the current one (those are the pages being left). Null when there is none, e.g. after a page reload.
+   */
+  private findHistoryIndexForDepth(depth: number): number | null {
+    if (this.historyIndex < 0 || this.pendingHistoryIndex !== null || !this.isOnOwnHistoryEntry()) {
+      return null;
+    }
+
+    for (let i = this.historyIndex - 1; i >= 0; i--) {
+      const entryDepth = this.historyDepths[i];
+
+      if (entryDepth === depth) {
+        return i;
+      }
+
+      if (entryDepth < depth) {
+        return null;
+      }
+    }
+
+    return null;
   }
 
   back() {
@@ -120,8 +264,7 @@ export class StackNavigationContext {
       return;
     }
 
-    this.stack.update(s => s.slice(0, targetIndex + 1));
-    this.updateUrl();
+    this.truncateTo(targetIndex + 1);
   }
 
   /**
@@ -132,6 +275,10 @@ export class StackNavigationContext {
       window.removeEventListener('popstate', this.popstateHandler);
       this.popstateHandler = undefined;
     }
+
+    this.historyDepths = [];
+    this.historyIndex = -1;
+    this.pendingHistoryIndex = null;
   }
 
   push(...pages: StackPageInfo<unknown>[]) {
@@ -142,10 +289,7 @@ export class StackNavigationContext {
 
   pop(count = 1) {
     if (this.stack().length > count) {
-      this.stack.update((stack) => {
-        return stack.slice(0, -count);
-      });
-      this.updateUrl();
+      this.truncateTo(this.stack().length - count);
     }
   }
 
@@ -182,21 +326,51 @@ export class StackNavigationContext {
    * Pushes a new history entry with native API, bypassing Angular's router
    */
   private nativePushState(url: string): void {
-    history.pushState({ stackNav: true, stackForward: true }, '', url);
+    if (this.historyIndex < 0) {
+      // Browser navigation is not initialized yet (the shell's first push).
+      history.pushState({ stackNav: true, stackForward: true }, '', url);
+      return;
+    }
+
+    if (!this.isOnOwnHistoryEntry()) {
+      // Another party (e.g. Angular's router) pushed the current entry, so `historyIndex` no longer maps to browser
+      // positions: start a new record whose first slot is that foreign entry. Its unknown depth (-1) keeps in-app back
+      // steps from going to it with history.go().
+      this.historySession = StackNavigationContext.newHistorySession();
+      this.historyDepths = [-1];
+      this.historyIndex = 0;
+    }
+
+    // Entries after the current one are gone once a new one is pushed.
+    this.historyDepths = [...this.historyDepths.slice(0, this.historyIndex + 1), this.stack().length];
+    this.historyIndex++;
+    history.pushState(this.historyState(this.historyIndex), '', url);
   }
 
   /**
    * Replaces current history entry with native API, bypassing Angular's router
    */
   private nativeReplaceState(url: string): void {
-    history.replaceState({ stackNav: true, stackForward: true }, '', url);
+    if (this.historyIndex < 0) {
+      history.replaceState({ stackNav: true, stackForward: true }, '', url);
+      return;
+    }
+
+    if (!this.isOnOwnHistoryEntry()) {
+      // The current entry is not the one at `historyIndex`: start a new record on it instead of mislabeling it.
+      this.startHistoryRecord();
+      return;
+    }
+
+    this.historyDepths[this.historyIndex] = this.stack().length;
+    this.replaceHistoryState(this.historyState(this.historyIndex), url);
   }
 
   /**
    * Updates the browser URL based on the current stack.
    * Uses native history API to avoid Angular's router intercepting URL changes.
    */
-  private updateUrl(): void {
+  private updateUrl(replace = false): void {
     if (this.skipUrlUpdate || !this._managesUrl) {
       return;
     }
@@ -206,7 +380,7 @@ export class StackNavigationContext {
 
     const currentPath = window.location.pathname;
 
-    if (currentPath === url) {
+    if (replace || currentPath === url) {
       this.nativeReplaceState(url);
     } else {
       this.nativePushState(url);

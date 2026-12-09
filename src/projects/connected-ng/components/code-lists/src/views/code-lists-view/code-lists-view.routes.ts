@@ -1,4 +1,4 @@
-import { Route, Routes } from '@angular/router';
+import { Route, Routes, UrlMatchResult, UrlSegment } from '@angular/router';
 import { CodeListsView } from './code-lists-view';
 
 /**
@@ -30,15 +30,21 @@ export function createCodeListsRoute(basePath: string): Route {
     path: basePath,
     children: [
       {
-        path: '',
-        component: CodeListsView,
-      },
-      {
-        path: '**',
+        /*
+         * One route for the base path and every sub path, so the router reuses CodeListsView (and its stack shell) when
+         * the URL changes between them, e.g. on browser back/forward. Separate '' and '**' routes would destroy and
+         * recreate the view, losing the stack's page state.
+         */
+        matcher: matchAllSegments,
         component: CodeListsView,
       }
     ]
   };
+}
+
+/** Matches the empty path and any sub path, consuming all segments. */
+export function matchAllSegments(segments: UrlSegment[]): UrlMatchResult {
+  return { consumed: segments };
 }
 
 /**
